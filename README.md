@@ -20,7 +20,9 @@ Run the automated tests with `npm test`; create a production frontend bundle wit
 
 - Passwords are hashed with bcrypt; authentication uses a signed, HTTP-only cookie.
 - Puzzle answers are stored server-side and never returned to the browser.
-- Each puzzle is single-use and expires after 15 minutes; a correct answer earns 100 points.
+- Each puzzle is single-use and expires after 15 minutes; players have three attempts, shown as hearts, and a correct answer earns 100 points.
+- Each puzzle offers a one-use hint and 50:50 lifeline; skipping ends the round without points and resets the streak.
+- Scoring adds a server-calculated speed bonus of up to 50 points during the first minute. Consecutive wins use 1×, 1.5×, then 2× multipliers; a wrong answer on the final heart or a skip resets the streak.
 - Protected player history, leaderboard, and role-protected admin statistics.
 - Helmet security headers, JSON size limits, and rate limits on authentication and gameplay endpoints.
 
