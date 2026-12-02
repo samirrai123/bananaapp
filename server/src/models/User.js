@@ -9,6 +9,8 @@ const userSchema = new mongoose.Schema(
     score: { type: Number, default: 0 },
     gamesPlayed: { type: Number, default: 0 },
     gamesWon: { type: Number, default: 0 },
+    currentStreak: { type: Number, default: 0, min: 0 },
+    bestStreak: { type: Number, default: 0, min: 0 },
   },
   { timestamps: true },
 );

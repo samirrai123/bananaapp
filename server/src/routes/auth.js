@@ -21,6 +21,8 @@ function publicUser(user) {
     score: user.score,
     gamesPlayed: user.gamesPlayed,
     gamesWon: user.gamesWon,
+    currentStreak: user.currentStreak,
+    bestStreak: user.bestStreak,
   };
 }
 

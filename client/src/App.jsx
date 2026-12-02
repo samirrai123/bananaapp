@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
 
 const initialForm = { name: '', email: '', password: '' };
@@ -37,6 +37,14 @@ function App() {
   const [adminData, setAdminData] = useState(null);
   const [adminError, setAdminError] = useState('');
   const [pageError, setPageError] = useState('');
+  const [clockNow, setClockNow] = useState(Date.now());
+  const [selectedDigit, setSelectedDigit] = useState(null);
+  const [lifelinesUsed, setLifelinesUsed] = useState([]);
+  const [lifelineHint, setLifelineHint] = useState('');
+  const [answerChoices, setAnswerChoices] = useState([]);
+  const [lifelineError, setLifelineError] = useState('');
+  const [attemptFeedback, setAttemptFeedback] = useState('');
+  const answerFormRef = useRef(null);
 
   useEffect(() => {
     api.me().then(({ user: current }) => setUser(current)).catch(() => {}).finally(() => setAuthReady(true));
@@ -53,6 +61,32 @@ function App() {
   }, []);
 
   useEffect(() => { loadLeaderboard(); }, [loadLeaderboard]);
+
+  useEffect(() => {
+    if (page !== 'game' || !game || result) return undefined;
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [page, game, result]);
+
+  useEffect(() => {
+    if (page !== 'game' || !game || result || authOpen || busy) return undefined;
+
+    function handleGameKeyDown(event) {
+      if (/^[0-9]$/.test(event.key)) {
+        event.preventDefault();
+        chooseDigit(event.key);
+      } else if (event.key === 'Backspace') {
+        event.preventDefault();
+        removeLastDigit();
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        answerFormRef.current?.requestSubmit();
+      }
+    }
+
+    window.addEventListener('keydown', handleGameKeyDown);
+    return () => window.removeEventListener('keydown', handleGameKeyDown);
+  }, [page, game, result, authOpen, busy, answer]);
 
   async function loadHistory() {
     try {
@@ -77,9 +111,17 @@ function App() {
     setGame(null);
     setResult(null);
     setAnswer('');
+    setSelectedDigit(null);
+    setLifelinesUsed([]);
+    setLifelineHint('');
+    setAnswerChoices([]);
+    setLifelineError('');
+    setAttemptFeedback('');
     setGameError('');
     try {
-      setGame(await api.newPuzzle());
+      const puzzle = await api.newPuzzle();
+      setClockNow(Date.now());
+      setGame(puzzle);
     } catch (error) {
       setGameError(error.message);
     }
@@ -90,10 +132,25 @@ function App() {
     if (!game || answer === '' || busy) return;
     setBusy(true);
     setGameError('');
+    setAttemptFeedback('');
     try {
       const response = await api.submitAnswer(game.gameId, answer);
+      setGame((current) => ({ ...current, attemptsRemaining: response.attemptsRemaining }));
+      if (!response.completed) {
+        setAnswer('');
+        setSelectedDigit(null);
+        setAttemptFeedback(response.message);
+        return;
+      }
       setResult(response);
-      setUser((current) => ({ ...current, score: response.totalScore, gamesPlayed: current.gamesPlayed + 1, gamesWon: current.gamesWon + (response.correct ? 1 : 0) }));
+      setUser((current) => ({
+        ...current,
+        score: response.totalScore,
+        gamesPlayed: current.gamesPlayed + 1,
+        gamesWon: current.gamesWon + (response.correct ? 1 : 0),
+        currentStreak: response.currentStreak,
+        bestStreak: response.bestStreak,
+      }));
       loadHistory();
       loadLeaderboard();
     } catch (error) {
@@ -101,6 +158,71 @@ function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function useLifeline(type) {
+    if (!game || busy || result || lifelinesUsed.includes(type)) return;
+    setBusy(true);
+    setLifelineError('');
+    try {
+      const response = await api.useLifeline(game.gameId, type);
+      setLifelinesUsed((used) => [...used, type]);
+      if (type === 'hint') setLifelineHint(response.hint);
+      else setAnswerChoices(response.choices);
+    } catch (error) {
+      setLifelineError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function skipPuzzle() {
+    if (!game || busy || result) return;
+    setBusy(true);
+    setGameError('');
+    try {
+      const response = await api.skipPuzzle(game.gameId);
+      setResult(response);
+      setUser((current) => ({
+        ...current,
+        score: response.totalScore,
+        gamesPlayed: current.gamesPlayed + 1,
+        currentStreak: response.currentStreak,
+        bestStreak: response.bestStreak,
+      }));
+      loadHistory();
+      loadLeaderboard();
+    } catch (error) {
+      setGameError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function chooseAnswerOption(value) {
+    if (busy || result) return;
+    setAnswer(String(value));
+    setSelectedDigit(null);
+    setAttemptFeedback('');
+  }
+
+  function chooseDigit(digit) {
+    if (busy || result) return;
+    setSelectedDigit(String(digit));
+    setAnswer((current) => current.length < 6 ? `${current}${digit}` : current);
+    setAttemptFeedback('');
+  }
+
+  function removeLastDigit() {
+    if (busy || result) return;
+    setAnswer(answer.slice(0, -1));
+    setSelectedDigit(answer.length > 1 ? answer.slice(-2, -1) : null);
+  }
+
+  function clearAnswer() {
+    if (busy || result) return;
+    setAnswer('');
+    setSelectedDigit(null);
   }
 
   async function submitAuth(event) {
@@ -155,25 +277,52 @@ function App() {
   }
 
   const accuracy = user?.gamesPlayed ? Math.round((user.gamesWon / user.gamesPlayed) * 100) : 0;
+  const bonusSecondsRemaining = game
+    ? Math.min(60, Math.max(0, Math.ceil((new Date(game.speedBonusExpiresAt).getTime() - clockNow) / 1000)))
+    : 0;
+  const currentStreak = user?.currentStreak ?? 0;
+  const currentMultiplier = currentStreak >= 3 ? 2 : currentStreak === 2 ? 1.5 : 1;
+  const bonusProgress = (bonusSecondsRemaining / 60) * 100;
+  const nextMilestoneProgress = Math.min(100, (currentStreak / 10) * 100);
   const goHome = () => { setPage('home'); setGameError(''); };
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <button className="brand" onClick={goHome} aria-label="Banana Challenge home">
-          <span className="brand-mark">b<span>.</span></span>
+    <div className={page === 'game' ? 'app-shell game-shell' : page === 'home' ? 'app-shell redesign-shell' : 'app-shell'}>
+      <header className={page === 'game' ? 'topbar game-topbar' : 'topbar'}>
+        <button className={page === 'game' ? 'brand game-brand' : 'brand'} onClick={goHome} aria-label="Banana Challenge home">
+          {page === 'game'
+            ? <span className="game-brand-icon" aria-hidden="true">🍌</span>
+            : page === 'home'
+              ? <span className="redesign-brand-icon" aria-hidden="true">🍌</span>
+              : <span className="brand-mark">b<span>.</span></span>}
           <span className="brand-name">banana<span>club</span></span>
         </button>
         <nav className="main-nav" aria-label="Main navigation">
-          <button className={page === 'home' ? 'nav-link active' : 'nav-link'} onClick={goHome}>Home</button>
-          <button className={page === 'leaderboard' ? 'nav-link active' : 'nav-link'} onClick={() => setPage('leaderboard')}>Leaderboard</button>
-          {user && <button className={page === 'dashboard' ? 'nav-link active' : 'nav-link'} onClick={openDashboard}>My stats</button>}
+          {page === 'game' ? (
+            <>
+              <button className="nav-link active" onClick={openGame}>Play</button>
+              <button className="nav-link" onClick={() => setPage('leaderboard')}>Leaderboard</button>
+              {user && <button className="nav-link" onClick={openDashboard}>History</button>}
+            </>
+          ) : (
+            <>
+              <button className={page === 'home' ? 'nav-link active' : 'nav-link'} onClick={page === 'home' ? openGame : goHome}>{page === 'home' ? 'Play' : 'Home'}</button>
+              <button className={page === 'leaderboard' ? 'nav-link active' : 'nav-link'} onClick={() => setPage('leaderboard')}>Leaderboard</button>
+              {user && <button className={page === 'dashboard' ? 'nav-link active' : 'nav-link'} onClick={openDashboard}>My stats</button>}
+            </>
+          )}
         </nav>
         <div className="account-actions">
           {user ? (
             <>
               {user.role === 'admin' && <button className="text-button admin-shortcut" onClick={openAdmin}>Admin</button>}
-              <button className="avatar-button" onClick={openDashboard} aria-label="Open your dashboard">{user.name.charAt(0).toUpperCase()}</button>
+              {page === 'game' ? (
+                <button className="game-user-chip" onClick={openDashboard} aria-label={`Open ${user.name}'s stats`}>
+                  <span>{user.name}</span><small>{user.role === 'admin' ? 'ADMIN' : 'PLAYER'}</small>
+                </button>
+              ) : (
+                <button className="avatar-button" onClick={openDashboard} aria-label="Open your dashboard">{user.name.charAt(0).toUpperCase()}</button>
+              )}
               <button className="text-button sign-out" onClick={signOut}>Sign out</button>
             </>
           ) : (
@@ -185,89 +334,270 @@ function App() {
         </div>
       </header>
 
-      <main>
+      <main className={page === 'game' ? 'game-main' : undefined}>
         {pageError && <div className="alert error-alert page-alert" role="alert">{pageError}</div>}
         {page === 'home' && (
           <>
-            <section className="hero">
-              <div className="hero-copy">
-                <div className="eyebrow"><span className="eyebrow-dot" /> YOUR DAILY DOSE OF BRAIN GAIN</div>
-                <h1>A little puzzle.<br />A <span className="highlight-word">lot</span> of <span className="highlight-word">aha.</span></h1>
-                <p className="hero-description">Take a tiny break, wake up your brain, and see what you can figure out. One picture. One answer. All the good feels.</p>
-                <div className="hero-actions">
-                  <button className="button button-dark button-large" onClick={openGame}>Play a round <Icon name="arrow" size={18} /></button>
-                  <button className="how-link" onClick={() => document.getElementById('how-to-play')?.scrollIntoView({ behavior: 'smooth' })}><span className="play-circle">▶</span> How to play</button>
+            <section className="redesign-hero" id="play">
+              <div className="redesign-hero-copy">
+                <div className="redesign-eyebrow"><span /> YOUR DAILY DOSE OF BRAIN GAIN</div>
+                <h1>A little puzzle.<br />A lot of <span>aha.</span></h1>
+                <p>Take a tiny break, wake up your brain, and crack a picture puzzle. One picture, one answer, all the good feels.</p>
+                <div className="redesign-actions">
+                  <button className="redesign-button" onClick={openGame}>Play a round <Icon name="arrow" size={19} /></button>
+                  <button className="redesign-text-link" onClick={() => document.getElementById('how-to-play')?.scrollIntoView({ behavior: 'smooth' })}>How to play <span aria-hidden="true">↓</span></button>
                 </div>
-                <div className="social-proof">
-                  <div className="avatar-stack"><span>J</span><span>M</span><span>A</span><span>K</span></div>
-                  <div><strong>Good company, great puzzles</strong><small>Join players getting their aha moment</small></div>
+                <div className="redesign-stats" aria-label="Your game stats">
+                  <div><strong>{currentStreak}</strong><span>streak</span></div>
+                  <div><strong>{(user?.score ?? 0).toLocaleString()}</strong><span>points</span></div>
                 </div>
               </div>
-              <div className="hero-art" aria-label="Illustration of the Banana Challenge puzzle game">
-                <div className="art-halo" />
-                <div className="sunburst">✳</div>
-                <div className="float-note note-one">tiny break<br />big brain ✦</div>
-                <div className="puzzle-card">
-                  <div className="puzzle-top"><span className="puzzle-label"><span /> TODAY’S PUZZLE</span><span className="puzzle-dots">•••</span></div>
-                  <div className="banana-equation">
-                    <div className="banana-row"><span>🍌</span><span>🍌</span><span>🍌</span><b>＝ 21</b></div>
-                    <div className="banana-row"><span>🍌</span><span>🍌</span><b>＝ 14</b></div>
-                    <div className="banana-row"><span>🍌</span><b>＋</b><span>🍌</span><b>＝ ?</b></div>
-                  </div>
-                  <div className="puzzle-answer"><span>Your answer</span><strong>?</strong><span className="answer-submit">→</span></div>
+              <div className="redesign-hero-art" aria-label="A playful preview of the picture puzzles">
+                <div className="redesign-spark redesign-spark-one" aria-hidden="true">✳</div>
+                <div className="redesign-note redesign-note-top">tiny break<br />big brain ✦</div>
+                <div className="redesign-puzzle-card">
+                  <div className="redesign-puzzle-tag">A LITTLE PREVIEW</div>
+                  <div className="redesign-fruit-row"><span>🍌</span><span>🍌</span><span>🍌</span><b>＝ ?</b></div>
+                  <div className="redesign-fruit-row"><span>🍎</span><span>🍎</span><b>＝ ?</b></div>
+                  <div className="redesign-fruit-row"><span>🍌</span><b>＋</b><span>🍎</span><b>＝ ?</b></div>
+                  <div className="redesign-puzzle-caption"><Icon name="sparkles" size={17} /> Your fresh puzzle is waiting</div>
                 </div>
-                <div className="float-note note-two"><span>✦</span> you’ve got this!</div>
-                <div className="sparkle sparkle-one">✦</div><div className="sparkle sparkle-two">✧</div>
-                <div className="art-caption"><span className="caption-icon"><Icon name="sparkles" size={18} /></span><span><b>Brain feeling switched on?</b><small>That’s the good stuff.</small></span></div>
+                <div className="redesign-note redesign-note-bottom">you’ve got this!</div>
+                <div className="redesign-spark redesign-spark-two" aria-hidden="true">✦</div>
               </div>
             </section>
 
-            <section className="trust-strip">
-              <span>A LITTLE CHALLENGE GOES A LONG WAY</span>
-              <div><strong>01</strong> fresh puzzle</div><i /><div><strong>02</strong> minutes to play</div><i /><div><strong>∞</strong> reasons to smile</div>
-            </section>
+            <div className="redesign-ticker" aria-hidden="true">
+              <div><span>🍌 tiny break, big brain ✦ aha! ✦ trust your hunch ✦</span><span>🍌 tiny break, big brain ✦ aha! ✦ trust your hunch ✦</span></div>
+            </div>
 
-            <section className="how-section" id="how-to-play">
-              <div className="section-heading">
-                <div><div className="eyebrow"><span className="eyebrow-dot" /> NO MANUAL REQUIRED</div><h2>Easy to start.<br /><span>Fun to figure out.</span></h2></div>
+            <section className="redesign-how-section" id="how-to-play">
+              <div className="redesign-section-heading">
+                <div><div className="redesign-eyebrow"><span /> NO MANUAL REQUIRED</div><h2>Easy to start.<br />Fun to figure out.</h2></div>
                 <p>All you need is a curious mind and a minute to spare. We’ll take care of the rest.</p>
               </div>
-              <div className="steps-grid">
-                <article className="step-card"><div className="step-number">01 <span>✳</span></div><div className="step-icon step-icon-yellow">◉</div><h3>Meet your puzzle</h3><p>A fresh visual brain teaser, ready whenever you are. No repeats, no pressure.</p></article>
-                <article className="step-card"><div className="step-number">02 <span>✳</span></div><div className="step-icon step-icon-peach">✎</div><h3>Trust your aha</h3><p>Look for the pattern, pop in your answer, and find out if your hunch was right.</p></article>
-                <article className="step-card"><div className="step-number">03 <span>✳</span></div><div className="step-icon step-icon-green">↗</div><h3>Keep your streak</h3><p>Rack up points, check your progress, and see how you stack up with the club.</p></article>
+              <div className="redesign-steps">
+                <article><b>🧩</b><h3>Meet your puzzle</h3><p>A fresh visual brain teaser, ready whenever you are. No repeats, no pressure.</p></article>
+                <article><b>💡</b><h3>Trust your aha</h3><p>Spot the pattern, pop in your answer, and find out if your hunch was right.</p></article>
+                <article><b>🔥</b><h3>Keep your streak</h3><p>Rack up points, check your progress, and see how you stack up with the club.</p></article>
               </div>
             </section>
 
-            <section className="cta-panel">
-              <div className="cta-spark">✳</div><div><div className="eyebrow">YOUR NEXT AHA IS WAITING</div><h2>Ready when you are.</h2><p>No downloads. No drama. Just a really good little puzzle.</p></div>
-              <button className="button button-dark button-large" onClick={openGame}>Let’s play <Icon name="arrow" size={18} /></button>
+            <section className="redesign-leaderboard" id="leaderboard-preview" aria-labelledby="home-leaderboard-title">
+              <div className="redesign-section-heading">
+                <div><div className="redesign-eyebrow"><span /> THE FRIENDLY LITTLE RACE</div><h2 id="home-leaderboard-title">Brains of the bunch.</h2></div>
+                <button className="redesign-text-link" onClick={() => setPage('leaderboard')}>Full leaderboard <Icon name="arrow" size={17} /></button>
+              </div>
+              <div className="redesign-leader-list">
+                {leaderboardError ? (
+                  <p className="redesign-leader-message" role="alert">{leaderboardError} <button onClick={loadLeaderboard}>Try again</button></p>
+                ) : leaders.length ? leaders.slice(0, 4).map((player, index) => {
+                  const isCurrentUser = player._id === user?.id || player._id === user?._id;
+                  return (
+                    <div className={isCurrentUser ? 'redesign-leader-row current-player' : 'redesign-leader-row'} key={player._id}>
+                      <span className="redesign-leader-rank">{['🥇', '🥈', '🥉'][index] ?? String(index + 1).padStart(2, '0')}</span>
+                      <strong>{player.name}{isCurrentUser ? ' (you)' : ''}</strong>
+                      <span>{player.score.toLocaleString()} pts</span>
+                    </div>
+                  );
+                }) : <p className="redesign-leader-message">The leaderboard is waiting for its first player.</p>}
+              </div>
+            </section>
+
+            <section className="redesign-cta">
+              <div className="redesign-eyebrow">YOUR NEXT AHA IS WAITING</div>
+              <h2>Ready when you are.</h2>
+              <p>No downloads. No drama. Just a really good little puzzle.</p>
+              <button className="redesign-button" onClick={openGame}>Let’s play <Icon name="arrow" size={19} /></button>
             </section>
           </>
         )}
 
         {page === 'game' && (
-          <section className="page-section game-section">
-            <button className="back-link" onClick={goHome}>← Back home</button>
-            <div className="page-title"><div className="eyebrow"><span className="eyebrow-dot" /> YOUR MOMENT OF AHA</div><h1>Take a good look.</h1><p>What number completes the puzzle? Trust your gut.</p></div>
-            {gameError && <div className="alert error-alert" role="alert">{gameError} {!game && <button className="inline-link" onClick={openGame}>Try again</button>}</div>}
-            {!game && !gameError && <div className="loading-card"><span className="loading-spinner" />Finding a fresh puzzle for you…</div>}
-            {game && <div className="play-card">
-              <div className="play-card-top"><span><span className="live-dot" /> FRESH PUZZLE</span><span><Icon name="clock" size={16} /> No rush</span></div>
-              <img className="puzzle-image" src={game.image} alt="A visual number puzzle. Work out the missing number." />
-              {result ? (
-                <div className={result.correct ? 'result-box result-good' : 'result-box result-try'}>
-                  <span className="result-icon">{result.correct ? '✓' : '↻'}</span><div><strong>{result.message}</strong><p>{result.correct ? `+${result.points} points added to your score.` : 'No points this time, but the next puzzle is a fresh start.'}</p></div>
-                  <button className="button button-dark" onClick={openGame}>Next puzzle <Icon name="arrow" size={16} /></button>
-                </div>
-              ) : (
-                <form className="answer-form" onSubmit={submitAnswer}>
-                  <label htmlFor="answer">Your answer</label>
-                  <div className="answer-controls"><input id="answer" type="number" min="0" max="999999" step="1" value={answer} onChange={(event) => setAnswer(event.target.value)} placeholder="Type a number…" required disabled={busy} /><button className="button button-dark" disabled={busy || answer === ''}>{busy ? 'Checking…' : <>Lock it in <Icon name="arrow" size={16} /></>}</button></div>
-                  <small>Take your best guess. You only get one go!</small>
-                </form>
-              )}
-            </div>}
+          <section className="game-screen">
+            <div className="game-screen-heading">
+              <div>
+                <span className="game-kicker">BANANA CHALLENGE · PUZZLE ROOM</span>
+                <h1>Ready, set, solve.</h1>
+                <p>One puzzle, one answer. A faster solve earns a bigger bonus.</p>
+              </div>
+              <button className="game-back-button" onClick={goHome}>← Home</button>
+            </div>
+            {gameError && <div className="game-error" role="alert">{gameError} {!game && <button onClick={openGame}>Try again</button>}</div>}
+            {!game && !gameError && <div className="game-loading-card"><span className="loading-spinner" />Finding a fresh puzzle for you…</div>}
+            {game && (
+              <div className="game-layout">
+                <section className="game-panel" aria-label="Current puzzle">
+                  <div className="game-stat-grid">
+                    <article className="game-stat-tile">
+                      <span>SCORE</span><strong>{(user?.score ?? 0).toLocaleString()}</strong><small>total points</small>
+                    </article>
+                    <article className="game-stat-tile">
+                      <span>STREAK</span><strong>{currentStreak} in a row</strong><small>×{currentMultiplier.toFixed(1)} multiplier</small>
+                    </article>
+                    <article className="game-stat-tile">
+                      <span>SPEED BONUS</span><strong>00:{String(bonusSecondsRemaining).padStart(2, '0')}</strong><small>first minute</small>
+                    </article>
+                    <article className="game-stat-tile">
+                      <span>LIVES</span>
+                      <div className="game-lives" role="img" aria-label={`${game.attemptsRemaining} of ${game.maxAttempts} hearts remaining`}>
+                        {Array.from({ length: game.maxAttempts }, (_, index) => (
+                          <span className={index < game.attemptsRemaining ? 'game-life-heart active' : 'game-life-heart'} key={index} aria-hidden="true">
+                            {index < game.attemptsRemaining ? '♥' : '♡'}
+                          </span>
+                        ))}
+                      </div>
+                      <small>{game.attemptsRemaining} of {game.maxAttempts} remaining</small>
+                    </article>
+                  </div>
+                  <div
+                    className="game-timer-track"
+                    role="progressbar"
+                    aria-label="Speed bonus time remaining"
+                    aria-valuemin="0"
+                    aria-valuemax="60"
+                    aria-valuenow={bonusSecondsRemaining}
+                  >
+                    <span style={{ width: `${bonusProgress}%` }} />
+                  </div>
+
+                  <div className="game-puzzle-frame">
+                    <div className="game-puzzle-label"><span className="game-live-dot" /> FRESH PUZZLE</div>
+                    <img className="game-puzzle-image" src={game.image} alt="A visual number puzzle. Work out the missing number." />
+                  </div>
+
+                  {result ? (
+                    <div className={result.correct ? 'game-feedback game-feedback-correct' : result.skipped ? 'game-feedback game-feedback-skipped' : 'game-feedback game-feedback-wrong'} role="status">
+                      <span className="game-feedback-icon" aria-hidden="true">{result.correct ? '✓' : result.skipped ? '↷' : '×'}</span>
+                      <div>
+                        <strong>{result.correct ? 'Correct!' : result.skipped ? 'Puzzle skipped' : 'Out of lives!'}</strong>
+                        <p>{result.correct
+                          ? `+${result.points} total · 100 base + ${result.timeBonus} speed bonus · ×${result.multiplier.toFixed(1)} streak.`
+                          : result.skipped
+                            ? 'No points this round. Your streak resets for the next one.'
+                            : 'You used all three hearts. Your streak resets for the next one.'}</p>
+                      </div>
+                      <button className="game-primary-button game-next-button" onClick={openGame}>Next puzzle <Icon name="arrow" size={16} /></button>
+                    </div>
+                  ) : (
+                    <>
+                      <section className="game-lifelines" aria-label="Puzzle lifelines">
+                        <div className="game-lifeline-heading">
+                          <strong>Need a hand?</strong>
+                          <span>Free · use each once</span>
+                        </div>
+                        <div className="game-lifeline-actions">
+                          <button type="button" onClick={() => useLifeline('hint')} disabled={busy || lifelinesUsed.includes('hint')}>
+                            💡 Hint{lifelinesUsed.includes('hint') ? ' used' : ''}
+                          </button>
+                          <button type="button" onClick={() => useLifeline('fifty-fifty')} disabled={busy || lifelinesUsed.includes('fifty-fifty')}>
+                            ½ 50:50{lifelinesUsed.includes('fifty-fifty') ? ' used' : ''}
+                          </button>
+                          <button type="button" className="game-skip-button" onClick={skipPuzzle} disabled={busy}>
+                            Skip puzzle
+                          </button>
+                        </div>
+                        {lifelineHint && <p className="game-lifeline-hint" role="status">{lifelineHint}</p>}
+                        {answerChoices.length > 0 && (
+                          <div className="game-answer-choices" aria-label="Choose one of two answers">
+                            {answerChoices.map((choice) => (
+                              <button
+                                key={choice}
+                                type="button"
+                                className={answer === String(choice) ? 'selected' : ''}
+                                onClick={() => chooseAnswerOption(choice)}
+                                aria-pressed={answer === String(choice)}
+                              >
+                                {choice}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {lifelineError && <p className="game-lifeline-error" role="alert">{lifelineError}</p>}
+                      </section>
+                      <form ref={answerFormRef} className="game-answer-form" onSubmit={submitAnswer}>
+                        <label htmlFor="game-answer">Your answer</label>
+                        <div className="game-answer-entry">
+                          <input
+                            id="game-answer"
+                            type="text"
+                            inputMode="none"
+                            value={answer}
+                            placeholder="Tap a number below"
+                            readOnly
+                            aria-readonly="true"
+                            aria-describedby="game-answer-help"
+                          />
+                          <button className="game-clear-button" type="button" onClick={removeLastDigit} disabled={busy || !answer} aria-label="Delete last digit">⌫</button>
+                          <button className="game-clear-button" type="button" onClick={clearAnswer} disabled={busy || !answer}>Clear</button>
+                        </div>
+                        {attemptFeedback && <p className="game-attempt-feedback" role="status">{attemptFeedback}</p>}
+                        <div className="game-answer-pad" aria-label="Number pad">
+                          {Array.from({ length: 10 }, (_, digit) => (
+                            <button
+                              key={digit}
+                              className={selectedDigit === String(digit) ? 'game-digit-button selected' : 'game-digit-button'}
+                              type="button"
+                              onClick={() => chooseDigit(digit)}
+                              disabled={busy}
+                              aria-pressed={selectedDigit === String(digit)}
+                              aria-label={`Enter ${digit}`}
+                            >
+                              {digit}
+                            </button>
+                          ))}
+                        </div>
+                        <p className="game-keyboard-help" id="game-answer-help">Use the number keys and Enter, or tap the pad. One answer per puzzle.</p>
+                        <button className="game-primary-button game-submit-button" type="submit" disabled={busy || answer === ''}>
+                          {busy ? 'Checking answer…' : 'Submit answer'}
+                        </button>
+                      </form>
+                    </>
+                  )}
+                </section>
+
+                <aside className="game-sidebar">
+                  <section className="game-side-card game-leaderboard-card" aria-labelledby="game-leaderboard-title">
+                    <div className="game-side-heading">
+                      <div><span className="game-side-kicker">THE CLUB</span><h2 id="game-leaderboard-title">Leaderboard</h2></div>
+                      <span className="game-period-label">ALL TIME</span>
+                    </div>
+                    {leaderboardError && <p className="game-side-error" role="alert">{leaderboardError}</p>}
+                    {leaders.length ? (
+                      <ol className="game-leader-list">
+                        {leaders.slice(0, 5).map((player, index) => {
+                          const isCurrentUser = player._id === user?.id || player._id === user?._id;
+                          return (
+                            <li className={isCurrentUser ? 'game-leader-row current-player' : 'game-leader-row'} key={player._id}>
+                              <span className="game-leader-rank">{String(index + 1).padStart(2, '0')}</span>
+                              <span className="game-leader-name">{player.name}{isCurrentUser ? ' (you)' : ''}</span>
+                              <strong>{player.score.toLocaleString()}</strong>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    ) : !leaderboardError ? <p className="game-side-empty">Play a puzzle to start the leaderboard.</p> : null}
+                      <button className="game-leaderboard-link" onClick={() => setPage('leaderboard')}>View leaderboard <Icon name="arrow" size={15} /></button>
+                  </section>
+
+                  <section className="game-side-card game-progress-card" aria-labelledby="game-progress-title">
+                    <div className="game-side-heading">
+                      <div><span className="game-side-kicker">YOUR NEXT MILESTONE</span><h2 id="game-progress-title">Hot streak</h2></div>
+                      <span className="game-badge-icon" aria-hidden="true">✦</span>
+                    </div>
+                    <p className="game-milestone-copy">Reach 10 consecutive wins for the streak milestone.</p>
+                    <div className="game-milestone-track" role="progressbar" aria-label="Progress toward a 10-win streak" aria-valuemin="0" aria-valuemax="10" aria-valuenow={Math.min(currentStreak, 10)}>
+                      <span style={{ width: `${nextMilestoneProgress}%` }} />
+                    </div>
+                    <div className="game-milestone-count">{Math.min(currentStreak, 10)} / 10 wins</div>
+                    <div className="game-side-metrics">
+                      <div><span>ACCURACY</span><strong>{accuracy}%</strong></div>
+                      <div><span>BEST STREAK</span><strong>{user?.bestStreak ?? 0}</strong></div>
+                    </div>
+                  </section>
+                </aside>
+              </div>
+            )}
           </section>
         )}
 
@@ -286,14 +616,15 @@ function App() {
         {page === 'dashboard' && user && (
           <section className="page-section">
             <div className="page-title"><div className="eyebrow"><span className="eyebrow-dot" /> YOUR PERSONAL SCORECARD</div><h1>Hey, {user.name.split(' ')[0]}.</h1><p>Every puzzle is progress. Here’s how you’re doing.</p></div>
-            <div className="stats-grid">
+            <div className="stats-grid stats-grid-four">
               <article className="stat-card stat-highlight"><span>YOUR POINTS</span><strong>{user.score.toLocaleString()}</strong><small>Every correct answer counts</small></article>
               <article className="stat-card"><span>ROUNDS PLAYED</span><strong>{user.gamesPlayed}</strong><small>One puzzle at a time</small></article>
               <article className="stat-card"><span>WIN RATE</span><strong>{accuracy}%</strong><small>{user.gamesWon} aha moment{user.gamesWon === 1 ? '' : 's'} so far</small></article>
+              <article className="stat-card"><span>WIN STREAK</span><strong>{user.currentStreak ?? 0}</strong><small>Best: {user.bestStreak ?? 0}</small></article>
             </div>
             <div className="history-card"><div className="history-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> THE RECENT RECAP</div><h2>Your puzzle history</h2></div><button className="button button-dark" onClick={openGame}>Play again <Icon name="arrow" size={16} /></button></div>
               {historyError && <div className="alert error-alert" role="alert">{historyError} <button className="inline-link" onClick={loadHistory}>Try again</button></div>}
-              {history.length ? history.map((entry) => <div className="history-row" key={entry._id}><span className={entry.correct ? 'history-status history-win' : 'history-status history-miss'}>{entry.correct ? '✓' : '↻'}</span><span><strong>{entry.correct ? 'Puzzle solved' : 'Good try'}</strong><small>{new Date(entry.completedAt).toLocaleString()}</small></span><strong className={entry.points ? 'history-points' : 'history-zero'}>{entry.points ? `+${entry.points} pts` : '—'}</strong></div>) : <div className="history-empty">Your first round is waiting. Go on, give it a go!</div>}
+              {history.length ? history.map((entry) => <div className="history-row" key={entry._id}><span className={entry.correct ? 'history-status history-win' : 'history-status history-miss'}>{entry.correct ? '✓' : entry.skipped ? '↷' : '↻'}</span><span><strong>{entry.correct ? 'Puzzle solved' : entry.skipped ? 'Puzzle skipped' : 'Good try'}</strong><small>{new Date(entry.completedAt).toLocaleString()}{entry.correct ? ` · ${entry.multiplier ?? 1}× streak · +${entry.timeBonus ?? 0} speed` : ' · streak reset'}</small></span><strong className={entry.points ? 'history-points' : 'history-zero'}>{entry.points ? `+${entry.points} pts` : '—'}</strong></div>) : <div className="history-empty">Your first round is waiting. Go on, give it a go!</div>}
             </div>
             {user.role === 'admin' && <button className="button button-outline admin-button" onClick={openAdmin}>Open admin dashboard <Icon name="arrow" size={16} /></button>}
           </section>
